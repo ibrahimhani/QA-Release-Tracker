@@ -1,14 +1,21 @@
 import requests
 from requests.auth import HTTPBasicAuth
-import json, re
+import json, re, os
 
-with open(r"H:\release_document_app\data.json") as f:
-    data = json.load(f)
+from dotenv import load_dotenv
+
+
+# with open(r"H:\release_document_app\data.json") as f:
+#     data = json.load(f)
 
 # ===== CONFIG =====
-JIRA_BASE_URL = "https://ibrahimrashidmazumder.atlassian.net"
-EMAIL = data["email"]
-API_TOKEN = data["auth_token"]
+
+
+load_dotenv()
+
+JIRA_BASE_URL = os.getenv("JIRA_BASE_URL")
+EMAIL = os.getenv("EMAIL")
+API_TOKEN = os.getenv("AUTH_TOKEN")
 
 # ===== UTILS =====
 def detect_status(text):
@@ -69,13 +76,21 @@ def extract_adf_text(content):
 
     return text.strip()
 
+
 def parse_defect(text, commenter_name):
-    issue_no = re.search(r"[Ii]ssue\s*[Nn]o:\s*(.*)", text)
-    title = re.search(r"[Tt]itle:\s*(.*)", text)
+    # Stop each field at the next label so one line like
+    # "Issue No: Title: My Title" does not put the title into issue_no.
+    issue_no = re.search(
+        r"[Ii]ssue\s*[Nn]o:\s*(.*?)(?=\s*[Tt]itle:|\Z)",
+        text,
+        re.DOTALL,
+    )
+    # Title is always followed by a newline before anything else → one line only.
+    title = re.search(r"[Tt]itle:\s*([^\n\r]*)", text)
 
     return {
         "issue_no": issue_no.group(1).strip() if issue_no else None,
-        "title": title.group(1).strip() if title else None,
+        "title": (title.group(1).strip() or None) if title else None,
         "commenter": commenter_name
     }
 
@@ -227,6 +242,7 @@ def fetch_jira_defects(jira_url):
 
     issues = {}
     replies = []
+    format_mismatches = []
 
     # ====================================
     # PASS 1 → MAIN ISSUE COMMENTS
@@ -237,7 +253,7 @@ def fetch_jira_defects(jira_url):
         if "parentId" in comment:
             replies.append(comment)
             continue
-
+        # If main comment then proceed
         body_content = comment["body"]["content"]
 
         text = extract_adf_text(body_content)
@@ -246,10 +262,19 @@ def fetch_jira_defects(jira_url):
 
         comment_id = str(comment["id"])
 
-        # Skip non-QA comments
+        # Skip non-QA comments (track URL + author for format mismatch review)
         if not is_qa_comment(text):
+            format_mismatches.append(
+                {
+                    "author": name,
+                    "comment_url": build_comment_url(
+                        issue_key, comment_id
+                    ),
+                }
+            )
             continue
-
+   
+        # If qa comment in correct format proceed
         parsed = parse_defect(text, name)
 
         parsed["jira_ticket"] = issue_key
@@ -290,8 +315,10 @@ def fetch_jira_defects(jira_url):
         elif "fixed in beta" in lower_reply:
             issues[parent_id]["status"] = "Fixed in Beta"
 
-
-    return list(issues.values())
+    return {
+        "defects": list(issues.values()),
+        "format_mismatches": format_mismatches,
+    }
 
 
 # lis = fetch_jira_defects("https://ibrahimrashidmazumder.atlassian.net/browse/KAN-4")
